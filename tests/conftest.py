@@ -23,6 +23,7 @@ _DEFAULT_ENV_VARS: dict[str, str] = {
     "clientSecret": "mock-client-secret",
     "USE_FAST_MCP_OAUTH_PROXY": "false",
     "HTTP_TRANSPORT": "false",
+    "ALLOW_UNAUTHENTICATED_LOCALHOST": "false",
     "FASTMCP_HTTP_PORT": "9002",
 }
 
