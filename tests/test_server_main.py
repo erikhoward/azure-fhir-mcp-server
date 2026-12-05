@@ -8,6 +8,7 @@ and HTTP/stdio transport configurations.
 """
 
 import importlib
+import logging
 import os
 import sys
 from unittest.mock import Mock, patch
@@ -50,20 +51,94 @@ class TestServerMain:
 
                     mock_mcp_server.run.assert_called_once_with()
 
-    def test_main_http_transport(self, mock_mcp_server: Mock) -> None:
-        """Test main function with HTTP transport."""
-        with patch('azure_fhir_mcp_server.server.TOOLS_CONFIG_PATH'):
-            with patch('azure_fhir_mcp_server.server.HTTP_TRANSPORT', True):
-                with patch('azure_fhir_mcp_server.server.FASTMCP_HTTP_PORT', 9002):
-                    with patch('azure_fhir_mcp_server.server.mcp', mock_mcp_server):
-                        server_module = self._get_server_module()
+    def test_main_http_transport_without_auth_refuses_to_start(
+        self, mock_mcp_server: Mock
+    ) -> None:
+        """HTTP transport without the OAuth proxy must not open a socket."""
+        with (
+            patch.dict(os.environ, {"FASTMCP_HOST": "0.0.0.0"}, clear=False),
+            patch('azure_fhir_mcp_server.server.HTTP_TRANSPORT', True),
+            patch('azure_fhir_mcp_server.server.USE_FAST_MCP_OAUTH_PROXY', False),
+            patch(
+                'azure_fhir_mcp_server.server.ALLOW_UNAUTHENTICATED_LOCALHOST',
+                False,
+            ),
+            patch('azure_fhir_mcp_server.server.FASTMCP_HTTP_PORT', 9002),
+            patch('azure_fhir_mcp_server.server.mcp', mock_mcp_server),
+        ):
+            server_module = self._get_server_module()
 
-                        server_module.main()
+            with pytest.raises(ValueError, match="Refusing to start"):
+                server_module.main()
 
-                        mock_mcp_server.run.assert_called_once_with(
-                            transport="http",
-                            port=9002
-                        )
+            mock_mcp_server.run.assert_not_called()
+
+    def test_main_http_transport_with_oauth_starts(self, mock_mcp_server: Mock) -> None:
+        """HTTP transport with the OAuth proxy configured starts normally."""
+        with (
+            patch('azure_fhir_mcp_server.server.HTTP_TRANSPORT', True),
+            patch('azure_fhir_mcp_server.server.USE_FAST_MCP_OAUTH_PROXY', True),
+            patch(
+                'azure_fhir_mcp_server.server.ALLOW_UNAUTHENTICATED_LOCALHOST',
+                False,
+            ),
+            patch('azure_fhir_mcp_server.server.FASTMCP_HTTP_PORT', 9002),
+            patch('azure_fhir_mcp_server.server.mcp', mock_mcp_server),
+        ):
+            server_module = self._get_server_module()
+
+            server_module.main()
+
+            mock_mcp_server.run.assert_called_once_with(
+                transport="http",
+                port=9002
+            )
+
+    def test_main_http_unauthenticated_localhost_opt_in(
+        self, mock_mcp_server: Mock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Opt-in unauthenticated HTTP binds to loopback and warns."""
+        with (
+            patch.dict(os.environ, {"FASTMCP_HOST": "0.0.0.0"}, clear=False),
+            patch('azure_fhir_mcp_server.server.HTTP_TRANSPORT', True),
+            patch('azure_fhir_mcp_server.server.USE_FAST_MCP_OAUTH_PROXY', False),
+            patch(
+                'azure_fhir_mcp_server.server.ALLOW_UNAUTHENTICATED_LOCALHOST',
+                True,
+            ),
+            patch('azure_fhir_mcp_server.server.FASTMCP_HTTP_PORT', 9002),
+            patch('azure_fhir_mcp_server.server.mcp', mock_mcp_server),
+        ):
+            server_module = self._get_server_module()
+
+            with caplog.at_level(logging.WARNING):
+                server_module.main()
+
+            mock_mcp_server.run.assert_called_once_with(
+                transport="http",
+                host="127.0.0.1",
+                port=9002
+            )
+            assert "SECURITY WARNING" in caplog.text
+            assert "127.0.0.1" in caplog.text
+            assert "ALLOW_UNAUTHENTICATED_LOCALHOST" in caplog.text
+
+    def test_main_stdio_ignores_localhost_opt_in(self, mock_mcp_server: Mock) -> None:
+        """Stdio transport stays on stdio even if the localhost opt-in is set."""
+        with (
+            patch('azure_fhir_mcp_server.server.HTTP_TRANSPORT', False),
+            patch('azure_fhir_mcp_server.server.USE_FAST_MCP_OAUTH_PROXY', False),
+            patch(
+                'azure_fhir_mcp_server.server.ALLOW_UNAUTHENTICATED_LOCALHOST',
+                True,
+            ),
+            patch('azure_fhir_mcp_server.server.mcp', mock_mcp_server),
+        ):
+            server_module = self._get_server_module()
+
+            server_module.main()
+
+            mock_mcp_server.run.assert_called_once_with()
 
     def test_server_initialization_oauth_mode(self, mock_env_vars: dict[str, str]) -> None:
         """Test server initialization in OAuth mode."""
@@ -209,6 +284,7 @@ class TestServerMain:
             assert FHIR_URL == "https://mock-fhir-server.example.com"
             assert USE_FAST_MCP_OAUTH_PROXY is False
             assert HTTP_TRANSPORT is False
+            assert server_module.ALLOW_UNAUTHENTICATED_LOCALHOST is False
             assert FASTMCP_HTTP_PORT == 9002
 
     def test_boolean_environment_variable_parsing(self, mock_env_vars: dict[str, str]) -> None:
@@ -237,6 +313,50 @@ class TestServerMain:
                     assert actual_transport == expected, (
                         f"Failed for value '{value}', expected {expected}, got {actual_transport}"
                     )
+
+    def test_allow_unauthenticated_localhost_parsing(
+        self, mock_env_vars: dict[str, str]
+    ) -> None:
+        """The localhost opt-in is true only for the string 'true'."""
+        test_cases = [
+            ("true", True),
+            ("TRUE", True),
+            ("false", False),
+            ("", False),
+            ("1", False),
+            ("yes", False),
+        ]
+
+        for value, expected in test_cases:
+            env_vars = dict(mock_env_vars)
+            env_vars["ALLOW_UNAUTHENTICATED_LOCALHOST"] = value
+            # Import must succeed even when HTTP is enabled; startup is what fails closed.
+            env_vars["HTTP_TRANSPORT"] = "true"
+
+            with patch.dict(os.environ, env_vars, clear=True):
+                with patch('azure_fhir_mcp_server.server.TOOLS_CONFIG_PATH'):
+                    server_module = self._reload_server_module()
+                    assert server_module.ALLOW_UNAUTHENTICATED_LOCALHOST is expected
+                    assert server_module.HTTP_TRANSPORT is True
+
+    def test_unauthenticated_http_error_is_actionable(self) -> None:
+        """The refusal tells operators to configure OAuth or the localhost opt-in."""
+        with (
+            patch('azure_fhir_mcp_server.server.HTTP_TRANSPORT', True),
+            patch('azure_fhir_mcp_server.server.USE_FAST_MCP_OAUTH_PROXY', False),
+            patch(
+                'azure_fhir_mcp_server.server.ALLOW_UNAUTHENTICATED_LOCALHOST',
+                False,
+            ),
+        ):
+            server_module = self._get_server_module()
+
+            with pytest.raises(ValueError, match="USE_FAST_MCP_OAUTH_PROXY") as exc_info:
+                server_module._http_bind_host()
+
+            message = str(exc_info.value)
+            assert "ALLOW_UNAUTHENTICATED_LOCALHOST" in message
+            assert "127.0.0.1" in message
 
     def test_port_validation_edge_cases(self, mock_env_vars: dict[str, str]) -> None:
         """Test port validation with edge cases."""

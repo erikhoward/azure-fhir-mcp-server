@@ -34,6 +34,24 @@ if not FHIR_URL:
 
 HTTP_TRANSPORT = os.environ.get("HTTP_TRANSPORT", "false").lower() == "true"
 
+# Unauthenticated HTTP is refused unless this explicit local-only opt-in is set.
+# The opt-in forces a loopback bind and never honors a wildcard host.
+ALLOW_UNAUTHENTICATED_LOCALHOST = os.environ.get(
+    "ALLOW_UNAUTHENTICATED_LOCALHOST", "false").lower() == "true"
+
+# Passed explicitly to mcp.run so FASTMCP_HOST cannot widen the bind.
+_UNAUTHENTICATED_HTTP_HOST = "127.0.0.1"
+
+_UNAUTHENTICATED_HTTP_ERROR = (
+    "Refusing to start: HTTP transport is enabled (HTTP_TRANSPORT=true) but "
+    "the OAuth proxy is not configured (USE_FAST_MCP_OAUTH_PROXY is not true). "
+    "An unauthenticated MCP HTTP endpoint would expose this server's Azure FHIR "
+    "credential to anyone who can reach the port. Set USE_FAST_MCP_OAUTH_PROXY=true "
+    "and configure the Azure OAuth proxy before using HTTP transport. For local "
+    "development only, set ALLOW_UNAUTHENTICATED_LOCALHOST=true to bind exclusively "
+    "to 127.0.0.1."
+)
+
 if USE_FAST_MCP_OAUTH_PROXY and not HTTP_TRANSPORT:
     raise ValueError(
         "When USE_FAST_MCP_OAUTH_PROXY is true, HTTP_TRANSPORT must also be true")
@@ -74,7 +92,8 @@ if USE_FAST_MCP_OAUTH_PROXY:
     logger.info(
         "FHIR MCP Server initialized with explicit Azure OAuth authentication")
 else:
-    # Client credentials mode: No authentication on MCP server
+    # Client credentials mode: the MCP endpoint itself has no authentication.
+    # main() refuses HTTP transport in this mode unless it is pinned to loopback.
     mcp = FastMCP("FHIR MCP Server")
     logger.info(
         "FHIR MCP Server initialized with client credentials authentication")
@@ -722,15 +741,63 @@ if USE_FAST_MCP_OAUTH_PROXY:
 _register_fhir_resource_handlers()
 
 
-def main() -> None:
-    if HTTP_TRANSPORT:
-        logger.info("Starting FHIR MCP Server with HTTP transport")
-        # OAuth requires HTTP transport
-        logger.info("Starting server on port %d", FASTMCP_HTTP_PORT)
-        mcp.run(
-            transport="http",
-            port=FASTMCP_HTTP_PORT
+def _http_bind_host() -> Optional[str]:
+    """Return a forced loopback host when HTTP has no OAuth proxy.
+
+    Called only when HTTP transport is enabled.
+
+    Returns:
+        The loopback address when the localhost opt-in is set. None when the
+        OAuth proxy is configured, so the caller keeps FastMCP's normal bind.
+
+    Raises:
+        ValueError: HTTP transport would start without authentication.
+    """
+    if USE_FAST_MCP_OAUTH_PROXY:
+        return None
+
+    if ALLOW_UNAUTHENTICATED_LOCALHOST:
+        logger.warning(
+            "SECURITY WARNING: starting HTTP transport without authentication. "
+            "Binding to %s only because ALLOW_UNAUTHENTICATED_LOCALHOST=true. "
+            "This process holds the server's Azure FHIR credential. Do not publish "
+            "this port. Set USE_FAST_MCP_OAUTH_PROXY=true before exposing the "
+            "MCP HTTP endpoint beyond this machine.",
+            _UNAUTHENTICATED_HTTP_HOST,
         )
+        return _UNAUTHENTICATED_HTTP_HOST
+
+    logger.error(_UNAUTHENTICATED_HTTP_ERROR)
+    raise ValueError(_UNAUTHENTICATED_HTTP_ERROR)
+
+
+def main() -> None:
+    """Start the MCP server on stdio, or on HTTP when that transport is enabled.
+
+    HTTP transport requires the OAuth proxy. Without it, startup fails unless
+    ALLOW_UNAUTHENTICATED_LOCALHOST is set, in which case the bind host is
+    forced to loopback.
+    """
+    if HTTP_TRANSPORT:
+        # Fail closed before any socket is opened. A configured OAuth proxy
+        # keeps the existing bind behavior. The localhost opt-in passes host
+        # explicitly so a FASTMCP_HOST of 0.0.0.0 cannot widen it.
+        bind_host = _http_bind_host()
+        logger.info("Starting FHIR MCP Server with HTTP transport")
+        logger.info("Starting server on port %d", FASTMCP_HTTP_PORT)
+        if bind_host is None:
+            mcp.run(
+                transport="http",
+                port=FASTMCP_HTTP_PORT
+            )
+        else:
+            logger.info(
+                "Binding unauthenticated HTTP transport to %s", bind_host)
+            mcp.run(
+                transport="http",
+                host=bind_host,
+                port=FASTMCP_HTTP_PORT
+            )
     else:
         logger.info("Starting FHIR MCP Server with stdio transport")
         # Client credentials can use stdio transport

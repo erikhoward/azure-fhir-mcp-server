@@ -20,7 +20,7 @@ See the FastMCP guidance on `mcp.json` here: [https://gofastmcp.com/integrations
 
 - Used for service-to-service authentication
 - Leave `USE_FAST_MCP_OAUTH_PROXY=false`
-- Keep `HTTP_TRANSPORT=false` to use stdio transport
+- Keep `HTTP_TRANSPORT=false` to use stdio transport. This mode does not open a network port.
 - Uses Azure AD client credentials flow
 
 ```json
@@ -59,8 +59,8 @@ The OAuth on-behalf-of flow requires a confidential Azure AD application that re
 6. Under **API permissions**, choose **Add a permission ➜ APIs my organization uses**, search for your Azure Health Data Services FHIR server, and add the delegated scopes required for your scenario. Grant admin consent so the FastMCP proxy can request tokens without an interactive prompt.
 
 - Environment variables:
-    - Set `USE_FAST_MCP_OAUTH_PROXY=true`
-    - Requires `HTTP_TRANSPORT=true`
+    - Set `USE_FAST_MCP_OAUTH_PROXY=true` (required whenever the server listens over HTTP)
+    - Set `HTTP_TRANSPORT=true`
 
 - Start the MCP server with:
 
@@ -82,6 +82,15 @@ uv run --env-file .env azure-fhir-mcp-server
 }
 ```
 
+### HTTP transport authentication
+
+The OAuth proxy is required for HTTP transport. The process holds the Azure FHIR credential, so an open MCP port is access to that credential.
+
+- With `HTTP_TRANSPORT=true` and `USE_FAST_MCP_OAUTH_PROXY=true`, the server starts the HTTP endpoint and FastMCP enforces Azure OAuth.
+- With `HTTP_TRANSPORT=true` and the OAuth proxy left unset, the server refuses to start. The error explains that the OAuth proxy must be configured. The server does not open a port, including on `0.0.0.0`.
+- Stdio transport (`HTTP_TRANSPORT=false`, the default) is unchanged.
+- Local development can opt in with `ALLOW_UNAUTHENTICATED_LOCALHOST=true`. The server then binds only to `127.0.0.1`, ignores a wider host such as `FASTMCP_HOST=0.0.0.0`, and logs a prominent warning. Leave this unset outside a trusted local machine.
+
 The following is a table of available environment configuration variables:
 
 | Variable | Description | Default | Required |
@@ -90,8 +99,9 @@ The following is a table of available environment configuration variables:
 | `clientId` | Azure App registration client ID | - | Yes |
 | `clientSecret` | Azure App registration client secret | - | Yes |
 | `tenantId` | Azure AD tenant ID | - | Yes |
-| `USE_FAST_MCP_OAUTH_PROXY` | Enable FastMCP Azure OAuth proxy integration | `false` | No |
-| `HTTP_TRANSPORT` | Run the MCP server over HTTP transport (required for OAuth proxy) | `false` | No |
+| `USE_FAST_MCP_OAUTH_PROXY` | Enable the FastMCP Azure OAuth proxy. Required when `HTTP_TRANSPORT=true` | `false` | No |
+| `HTTP_TRANSPORT` | Serve MCP over HTTP. Startup fails unless the OAuth proxy is configured (or the localhost opt-in below is set) | `false` | No |
+| `ALLOW_UNAUTHENTICATED_LOCALHOST` | Opt in to unauthenticated HTTP bound only to `127.0.0.1`. Logs a warning. | `false` | No |
 | `FASTMCP_HTTP_PORT` | Port exposed when `HTTP_TRANSPORT=true` | `9002` | No |
 | `FHIR_SCOPE` | Override FHIR audience scope for the OBO flow (space-separated) | `{fhirUrl}/.default` | No |
 | `FASTMCP_SERVER_AUTH_AZURE_BASE_URL` | Public base URL of your FastMCP server | `http://localhost:9002` | No |
@@ -166,6 +176,8 @@ fhirUrl=https://your-fhir-server.azurehealthcareapis.com/fhir
 clientId=your-client-id
 clientSecret=your-client-secret
 tenantId=your-tenant-id
+HTTP_TRANSPORT=false
+USE_FAST_MCP_OAUTH_PROXY=false
 ```
 
 5 - Claude Desktop Configuration
