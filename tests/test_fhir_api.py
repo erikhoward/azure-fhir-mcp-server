@@ -44,7 +44,8 @@ class TestFhirApiIntegration:
         mock_get.assert_called_once_with(
             "https://mock-fhir-server.example.com/Patient/test-id",
             headers={"Authorization": "Bearer test_token"},
-            timeout=30
+            timeout=30,
+            allow_redirects=False,
         )
 
     @pytest.mark.asyncio

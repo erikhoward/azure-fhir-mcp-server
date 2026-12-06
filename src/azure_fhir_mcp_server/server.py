@@ -1,9 +1,11 @@
 import importlib
 import logging
 import os
+import re
 from pathlib import Path
 from threading import Lock
 from typing import Any, Dict, List, Optional, cast
+from urllib.parse import quote, urlsplit
 
 import msal  # type: ignore[import-untyped]
 import requests
@@ -61,20 +63,83 @@ if not fastmcp_http_port_str.isdigit():
     raise ValueError("FASTMCP_HTTP_PORT must be a valid integer")
 FASTMCP_HTTP_PORT = int(fastmcp_http_port_str)
 
+# MCP client redirects. Loopback is the default. A public base URL must set
+# an explicit list; an unset list is not "allow every URI".
+_LOOPBACK_CLIENT_REDIRECT_URIS = [
+    "http://127.0.0.1:*",
+    "http://localhost:*",
+    "http://[::1]:*",
+]
+_LOOPBACK_HTTP_HOSTS = ("127.0.0.1", "localhost", "::1")
+_HTTP_TRANSPORTS = frozenset({"http", "sse", "streamable-http"})
+_FHIR_ID_TOKEN = re.compile(r"^[A-Za-z0-9\-\.]{1,64}$")
+_OAUTH_REDIRECT_ENV = "OAUTH_ALLOWED_CLIENT_REDIRECT_URIS"
+
+
+def _is_loopback_hostname(hostname: Optional[str]) -> bool:
+    """True when a URL host is a loopback name or address."""
+    if not hostname:
+        return False
+    return hostname.lower().strip("[]") in {"localhost", "127.0.0.1", "::1"}
+
+
+def _oauth_client_redirect_uris(base_url: str) -> List[str]:
+    """Return the MCP client redirect allow-list for this base URL.
+
+    An explicit OAUTH_ALLOWED_CLIENT_REDIRECT_URIS value always wins. When it
+    is unset, a loopback base URL is limited to loopback clients. Any other
+    base URL refuses to start so a public listener cannot accept arbitrary
+    redirect targets.
+    """
+    raw = os.environ.get(_OAUTH_REDIRECT_ENV, "")
+    patterns = [part for part in re.split(r"[\s,]+", raw.strip()) if part]
+    if patterns:
+        return patterns
+    if _is_loopback_hostname(urlsplit(base_url).hostname):
+        return list(_LOOPBACK_CLIENT_REDIRECT_URIS)
+    raise ValueError(
+        "Refusing to start: the OAuth base URL is not loopback "
+        f"({base_url}) and {_OAUTH_REDIRECT_ENV} is not set. "
+        "Set that variable to the MCP client redirect URIs you trust "
+        "(space-separated; '*' wildcards are allowed). "
+        "Example: http://127.0.0.1:* https://claude.ai/api/mcp/auth_callback"
+    )
+
+
+def _oauth_base_hostnames(base_url: str) -> List[str]:
+    """Hostnames that may appear in Host when OAuth advertises base_url."""
+    hostname = urlsplit(base_url).hostname
+    if not hostname:
+        return []
+    return [hostname.strip("[]")]
+
+
 # Initialize MCP server with explicit Azure provider configuration
 if USE_FAST_MCP_OAUTH_PROXY:
-    # The AzureProvider handles Azure's token format and validation
-    client_id = os.environ.get("clientId") or ""
-    client_secret = os.environ.get("clientSecret") or ""
-    tenant_id = os.environ.get("tenantId") or ""
+    # The AzureProvider handles Azure's token format and validation.
+    # FastMCP issues its own tokens to MCP clients and keeps the Azure
+    # access token server-side for the on-behalf-of exchange.
+    client_id = (os.environ.get("clientId") or "").strip()
+    client_secret = (os.environ.get("clientSecret") or "").strip()
+    tenant_id = (os.environ.get("tenantId") or "").strip()
+    if not client_id or not client_secret or not tenant_id:
+        raise ValueError(
+            "OAuth proxy requires clientId, clientSecret, and tenantId. "
+            "Refusing to start with blank Azure credentials."
+        )
+
+    oauth_base_url = os.environ.get(
+        "FASTMCP_SERVER_AUTH_AZURE_BASE_URL",
+        f"http://localhost:{FASTMCP_HTTP_PORT}",
+    )
+    oauth_redirect_uris = _oauth_client_redirect_uris(oauth_base_url)
 
     auth_provider = AzureProvider(
         client_id=client_id,  # Your Azure App Client ID
         client_secret=client_secret,  # Your Azure App Client Secret
         tenant_id=tenant_id,  # Your Azure Tenant ID (REQUIRED)
         # Must match your App registration
-        base_url=os.environ.get(
-            "FASTMCP_SERVER_AUTH_AZURE_BASE_URL", f"http://localhost:{FASTMCP_HTTP_PORT}"),
+        base_url=oauth_base_url,
         redirect_path=os.environ.get(
             "FASTMCP_SERVER_AUTH_AZURE_REDIRECT_PATH", "/auth/callback"),  # Auth callback path
         identifier_uri=os.environ.get(
@@ -86,6 +151,7 @@ if USE_FAST_MCP_OAUTH_PROXY:
         additional_authorize_scopes=os.environ.get("FASTMCP_SERVER_AUTH_AZURE_ADDITIONAL_AUTHORIZE_SCOPES", "").split(
             # Additional FHIR scopes
         ) if os.environ.get("FASTMCP_SERVER_AUTH_AZURE_ADDITIONAL_AUTHORIZE_SCOPES") else None,
+        allowed_client_redirect_uris=oauth_redirect_uris,
     )
 
     mcp = FastMCP(name="Azure FHIR MCP Server", auth=auth_provider)
@@ -337,7 +403,9 @@ async def get_fhir_token(ctx: Optional[Context] = None) -> str:
                 if ctx:
                     await ctx.error(error_msg)
                 raise RuntimeError(error_msg)
-            # Extract raw token string
+            # FastMCP validates its own JWT, then get_access_token() returns
+            # the upstream Azure access token kept server-side. That is the
+            # assertion MSAL needs. Clients never receive this token.
             raw_user_token = getattr(
                 user_token_obj, 'token', None) or str(user_token_obj)
             if not raw_user_token or raw_user_token == 'None':
@@ -384,15 +452,35 @@ async def get_fhir_token(ctx: Optional[Context] = None) -> str:
             raise
 
 
+def _require_fhir_id(resource_id: str) -> str:
+    """Return a quoted FHIR id, or raise ValueError.
+
+    FHIR ids are a single token of letters, digits, hyphens, and dots.
+    Quoting keeps the value one path segment even if that rule is later relaxed.
+    """
+    if _FHIR_ID_TOKEN.fullmatch(resource_id) is None:
+        raise ValueError("Invalid FHIR resource id")
+    return quote(resource_id, safe="")
+
+
+def _fhir_collection_url(resource_type: str) -> str:
+    """Build a FHIR collection URL with a quoted resource type."""
+    if FHIR_URL is None:
+        raise ValueError("FHIR_URL is not configured")
+    return f"{FHIR_URL.rstrip('/')}/{quote(resource_type, safe='')}"
+
+
 async def _fetch_fhir_resource(resource_type: str, ctx: Optional[Context] = None, resource_id: Optional[str] = None) -> Dict[str, Any]:
     try:
+        safe_id = _require_fhir_id(resource_id) if resource_id is not None else None
         token = await get_fhir_token(ctx)
         headers = {"Authorization": f"Bearer {token}"}
-        url = f"{FHIR_URL}/{resource_type}"
-        if resource_id is not None:
-            url = f"{url}/{resource_id}"
+        url = _fhir_collection_url(resource_type)
+        if safe_id is not None:
+            url = f"{url}/{safe_id}"
 
-        response = requests.get(url, headers=headers, timeout=30)
+        response = requests.get(
+            url, headers=headers, timeout=30, allow_redirects=False)
 
         if response.status_code == 404:
             missing_target = f"{resource_type} with ID {resource_id}" if resource_id else resource_type
@@ -435,13 +523,15 @@ async def _fetch_fhir_resource_with_search(resource_type: str, ctx: Optional[Con
     try:
         token = await get_fhir_token(ctx)
         headers = {"Authorization": f"Bearer {token}"}
-        url = f"{FHIR_URL}/{resource_type}"
+        url = _fhir_collection_url(resource_type)
 
         if search_params:
             response = requests.get(
-                url, headers=headers, params=search_params, timeout=30)
+                url, headers=headers, params=search_params, timeout=30,
+                allow_redirects=False)
         else:
-            response = requests.get(url, headers=headers, timeout=30)
+            response = requests.get(
+                url, headers=headers, timeout=30, allow_redirects=False)
 
         if response.status_code == 404:
             message = f"{resource_type} not found"
@@ -666,13 +756,14 @@ async def search_fhir(resource_type: str, search_params: Optional[Dict[str, Any]
         headers = {"Authorization": f"Bearer {token}"}
 
         # Build URL with search parameters
-        url = f"{FHIR_URL}/{resource_type}"
+        url = _fhir_collection_url(resource_type)
 
         if ctx:
             await ctx.info(f"Searching {resource_type} with params: {search_params}")
 
         response = requests.get(url, headers=headers,
-                                params=search_params, timeout=30)
+                                params=search_params, timeout=30,
+                                allow_redirects=False)
 
         if response.status_code != 200:
             error_msg = f"Search failed: {response.status_code} - {response.text}"
@@ -757,18 +848,101 @@ def _http_bind_host() -> Optional[str]:
         return None
 
     if ALLOW_UNAUTHENTICATED_LOCALHOST:
-        logger.warning(
-            "SECURITY WARNING: starting HTTP transport without authentication. "
-            "Binding to %s only because ALLOW_UNAUTHENTICATED_LOCALHOST=true. "
-            "This process holds the server's Azure FHIR credential. Do not publish "
-            "this port. Set USE_FAST_MCP_OAUTH_PROXY=true before exposing the "
-            "MCP HTTP endpoint beyond this machine.",
-            _UNAUTHENTICATED_HTTP_HOST,
-        )
+        # main() and the listen guard both call this. Warn once per process.
+        if not getattr(_http_bind_host, "announced", False):
+            logger.warning(
+                "SECURITY WARNING: starting HTTP transport without authentication. "
+                "Binding to %s only because ALLOW_UNAUTHENTICATED_LOCALHOST=true. "
+                "This process holds the server's Azure FHIR credential. Do not publish "
+                "this port. Set USE_FAST_MCP_OAUTH_PROXY=true before exposing the "
+                "MCP HTTP endpoint beyond this machine.",
+                _UNAUTHENTICATED_HTTP_HOST,
+            )
+            setattr(_http_bind_host, "announced", True)
         return _UNAUTHENTICATED_HTTP_HOST
 
     logger.error(_UNAUTHENTICATED_HTTP_ERROR)
     raise ValueError(_UNAUTHENTICATED_HTTP_ERROR)
+
+
+def _origin_protected_kwargs(
+    transport: Optional[str],
+    kwargs: Dict[str, Any],
+    *,
+    set_host: bool,
+) -> Dict[str, Any]:
+    """Apply the HTTP auth gate and Host/Origin protection to listen kwargs.
+
+    Non-HTTP transports are returned unchanged. HTTP and SSE refuse to start
+    unless OAuth is configured or the localhost opt-in is set. The opt-in
+    forces host 127.0.0.1 when the caller can set a bind address.
+    """
+    if transport not in _HTTP_TRANSPORTS:
+        return kwargs
+
+    bind_host = _http_bind_host()
+    prepared = dict(kwargs)
+    if set_host and bind_host is not None:
+        prepared["host"] = bind_host
+    prepared["host_origin_protection"] = True
+
+    hosts: List[str] = list(_LOOPBACK_HTTP_HOSTS)
+    if USE_FAST_MCP_OAUTH_PROXY:
+        base_url = os.environ.get(
+            "FASTMCP_SERVER_AUTH_AZURE_BASE_URL",
+            f"http://localhost:{FASTMCP_HTTP_PORT}",
+        )
+        hosts.extend(_oauth_base_hostnames(base_url))
+    extra_hosts = prepared.get("allowed_hosts") or []
+    hosts.extend(extra_hosts)
+    prepared["allowed_hosts"] = list(dict.fromkeys(host for host in hosts if host))
+    return prepared
+
+
+def _install_listen_guard(server: Any) -> None:
+    """Make run_async, run_http_async, and http_app fail closed.
+
+    fastmcp run loads this module and calls run_async. That path never enters
+    main(), so the gate has to live on the server object itself.
+    """
+    if getattr(server, "_fhir_listen_guard", False):
+        return
+
+    original_run_async = server.run_async
+    original_run_http_async = server.run_http_async
+    original_http_app = server.http_app
+
+    async def run_async(
+        transport: Optional[str] = None,
+        show_banner: Optional[bool] = None,
+        **kwargs: Any,
+    ) -> None:
+        import fastmcp
+
+        resolved = transport if transport is not None else fastmcp.settings.transport
+        guarded = _origin_protected_kwargs(resolved, kwargs, set_host=True)
+        if show_banner is None:
+            await original_run_async(resolved, **guarded)
+            return
+        await original_run_async(resolved, show_banner=show_banner, **guarded)
+
+    async def run_http_async(*args: Any, **kwargs: Any) -> None:
+        transport = kwargs.get("transport", "http")
+        guarded = _origin_protected_kwargs(transport, kwargs, set_host=True)
+        await original_run_http_async(*args, **guarded)
+
+    def http_app(*args: Any, **kwargs: Any) -> Any:
+        transport = kwargs.get("transport", "http")
+        guarded = _origin_protected_kwargs(transport, kwargs, set_host=False)
+        return original_http_app(*args, **guarded)
+
+    server.run_async = run_async
+    server.run_http_async = run_http_async
+    server.http_app = http_app
+    server._fhir_listen_guard = True
+
+
+_install_listen_guard(mcp)
 
 
 def main() -> None:
@@ -800,8 +974,8 @@ def main() -> None:
             )
     else:
         logger.info("Starting FHIR MCP Server with stdio transport")
-        # Client credentials can use stdio transport
-        mcp.run()
+        # Pass the transport explicitly so FASTMCP_TRANSPORT cannot open a port.
+        mcp.run(transport="stdio")
 
 
 # Main execution

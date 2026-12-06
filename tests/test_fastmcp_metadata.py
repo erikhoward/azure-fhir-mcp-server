@@ -21,6 +21,28 @@ import yaml
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 
 
+async def _tools_by_name(mcp: Any) -> Dict[str, Any]:
+    """Index discovered tools by name across FastMCP 2 and 4."""
+    if hasattr(mcp, "get_tools"):
+        found = await mcp.get_tools()
+        return dict(found)
+    tools = await mcp.list_tools()
+    return {tool.name: tool for tool in tools}
+
+
+async def _templates_by_uri(mcp: Any) -> Dict[str, Any]:
+    """Index discovered resource templates by URI across FastMCP 2 and 4."""
+    if hasattr(mcp, "get_resource_templates"):
+        found = await mcp.get_resource_templates()
+        return dict(found)
+    templates = await mcp.list_resource_templates()
+    keyed: Dict[str, Any] = {}
+    for template in templates:
+        uri = getattr(template, "uri_template", None) or getattr(template, "uri", None)
+        keyed[str(uri)] = template
+    return keyed
+
+
 class TestFastMCPMetadata:
     """Test suite for validating FastMCP metadata consistency with catalog.yaml."""
 
@@ -132,7 +154,7 @@ class TestFastMCPMetadata:
 
         # Test tool discovery using FastMCP methods
         try:
-            discovered_tools_dict: Any = await mcp.get_tools()
+            discovered_tools_dict = await _tools_by_name(mcp)
             discovered_tool_names = set(discovered_tools_dict.keys())
             tools_list = cast(List[Dict[str, Any]], catalog["tools"])
             catalog_tool_names = {tool.get("name")
@@ -160,7 +182,7 @@ class TestFastMCPMetadata:
 
         # Test resource templates discovery - this is where FastMCP exposes resource patterns
         try:
-            discovered_templates_dict: Any = await mcp.get_resource_templates()
+            discovered_templates_dict = await _templates_by_uri(mcp)
             discovered_template_uris = set(discovered_templates_dict.keys())
 
             # Resource templates should match the URI patterns from catalog
@@ -195,11 +217,11 @@ class TestFastMCPMetadata:
                 assert server_info is not None
 
             # Test that we can introspect the server
-            discovered_tools = await mcp.get_tools()
+            discovered_tools = await _tools_by_name(mcp)
             assert len(
                 discovered_tools) > 0, "FastMCP should discover at least one tool"
 
-            discovered_templates = await mcp.get_resource_templates()
+            discovered_templates = await _templates_by_uri(mcp)
             assert len(
                 discovered_templates) > 0, "FastMCP should discover resource templates"
 
@@ -247,10 +269,10 @@ class TestFastMCPMetadata:
         mcp: Any = mcp_server["mcp"]
 
         try:
-            discovered_tools = await mcp.get_tools()
+            discovered_tools = await _tools_by_name(mcp)
             print(f"  Tools discovered: {list(discovered_tools.keys())}")
 
-            discovered_templates = await mcp.get_resource_templates()
+            discovered_templates = await _templates_by_uri(mcp)
             print(
                 f"  Resource templates discovered: {len(discovered_templates)}")
 

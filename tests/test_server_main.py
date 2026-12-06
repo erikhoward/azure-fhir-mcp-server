@@ -49,7 +49,7 @@ class TestServerMain:
 
                     server_module.main()
 
-                    mock_mcp_server.run.assert_called_once_with()
+                    mock_mcp_server.run.assert_called_once_with(transport="stdio")
 
     def test_main_http_transport_without_auth_refuses_to_start(
         self, mock_mcp_server: Mock
@@ -138,7 +138,7 @@ class TestServerMain:
 
             server_module.main()
 
-            mock_mcp_server.run.assert_called_once_with()
+            mock_mcp_server.run.assert_called_once_with(transport="stdio")
 
     def test_server_initialization_oauth_mode(self, mock_env_vars: dict[str, str]) -> None:
         """Test server initialization in OAuth mode."""
@@ -180,7 +180,8 @@ class TestServerMain:
             "FASTMCP_SERVER_AUTH_AZURE_REDIRECT_PATH": "/custom/callback",
             "FASTMCP_SERVER_AUTH_AZURE_IDENTIFIER_URI": "api://custom-client-id",
             "FASTMCP_SERVER_AUTH_AZURE_REQUIRED_SCOPES": "custom_scope access_scope",
-            "FASTMCP_SERVER_AUTH_AZURE_ADDITIONAL_AUTHORIZE_SCOPES": "fhir_scope admin_scope"
+            "FASTMCP_SERVER_AUTH_AZURE_ADDITIONAL_AUTHORIZE_SCOPES": "fhir_scope admin_scope",
+            "OAUTH_ALLOWED_CLIENT_REDIRECT_URIS": "https://app.example/callback",
         })
 
         with patch.dict(os.environ, env_vars, clear=True):
@@ -199,7 +200,9 @@ class TestServerMain:
                             identifier_uri="api://custom-client-id",
                             required_scopes=["custom_scope", "access_scope"],
                             additional_authorize_scopes=[
-                                "fhir_scope", "admin_scope"]
+                                "fhir_scope", "admin_scope"],
+                            allowed_client_redirect_uris=[
+                                "https://app.example/callback"],
                         )
 
     def test_azure_provider_default_configuration(self, mock_env_vars: dict[str, str]) -> None:
@@ -225,7 +228,12 @@ class TestServerMain:
                             redirect_path="/auth/callback",
                             identifier_uri="api://mock-client-id",
                             required_scopes=["user_impersonation"],
-                            additional_authorize_scopes=None
+                            additional_authorize_scopes=None,
+                            allowed_client_redirect_uris=[
+                                "http://127.0.0.1:*",
+                                "http://localhost:*",
+                                "http://[::1]:*",
+                            ],
                         )
 
     def test_server_logging_configuration(self) -> None:
