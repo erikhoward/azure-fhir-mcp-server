@@ -84,12 +84,21 @@ uv run --env-file .env azure-fhir-mcp-server
 
 ### HTTP transport authentication
 
-The OAuth proxy is required for HTTP transport. The process holds the Azure FHIR credential, so an open MCP port is access to that credential.
+The OAuth proxy is required for HTTP transport. The process holds the Azure FHIR credential, so an open MCP port is access to that credential. The same rule applies to `python -m`, the `azure-fhir-mcp-server` command, and `fastmcp run` (`run_async` for `http`, `sse`, and `streamable-http`).
 
-- With `HTTP_TRANSPORT=true` and `USE_FAST_MCP_OAUTH_PROXY=true`, the server starts the HTTP endpoint and FastMCP enforces Azure OAuth.
-- With `HTTP_TRANSPORT=true` and the OAuth proxy left unset, the server refuses to start. The error explains that the OAuth proxy must be configured. The server does not open a port, including on `0.0.0.0`.
-- Stdio transport (`HTTP_TRANSPORT=false`, the default) is unchanged.
-- Local development can opt in with `ALLOW_UNAUTHENTICATED_LOCALHOST=true`. The server then binds only to `127.0.0.1`, ignores a wider host such as `FASTMCP_HOST=0.0.0.0`, and logs a prominent warning. Leave this unset outside a trusted local machine.
+- With `HTTP_TRANSPORT=true` and `USE_FAST_MCP_OAUTH_PROXY=true`, the server starts the HTTP endpoint and FastMCP enforces Azure OAuth. MCP clients receive a FastMCP-issued token. The Azure access token stays on the server and is used only for the on-behalf-of exchange.
+- With `HTTP_TRANSPORT=true` and the OAuth proxy left unset, the server refuses to start. The error explains that the OAuth proxy must be configured. The server does not open a port, including on `0.0.0.0`. `FASTMCP_TRANSPORT=http` cannot bypass that refusal.
+- Stdio transport (`HTTP_TRANSPORT=false`, the default) does not open a port. The console script always passes `transport="stdio"`.
+- Local development can opt in with `ALLOW_UNAUTHENTICATED_LOCALHOST=true`. The server then binds only to `127.0.0.1`, ignores a wider host such as `FASTMCP_HOST=0.0.0.0` or `fastmcp run --host 0.0.0.0`, and logs a prominent warning. Leave this unset outside a trusted local machine.
+- Every HTTP and SSE listener validates `Host` and `Origin` (DNS-rebinding protection), including `127.0.0.1`. Loopback names are allowed. When the OAuth base URL is public, that hostname is allowed too.
+
+MCP client redirect URIs are restricted:
+
+- A loopback base URL (`localhost`, `127.0.0.1`, or `::1`, the default) allows only loopback client redirects.
+- Any other `FASTMCP_SERVER_AUTH_AZURE_BASE_URL` refuses to start until `OAUTH_ALLOWED_CLIENT_REDIRECT_URIS` is set to the client redirects you trust. Space-separated. `*` wildcards are allowed.
+- Setting `OAUTH_ALLOWED_CLIENT_REDIRECT_URIS` replaces the loopback default, including on localhost.
+
+FastMCP shows its own consent page before redirecting to Entra. The first login for a client requires that confirmation. The app registration also needs the `offline_access` delegated permission so the server can refresh the Azure token without giving that refresh token to the client.
 
 The following is a table of available environment configuration variables:
 
@@ -104,7 +113,8 @@ The following is a table of available environment configuration variables:
 | `ALLOW_UNAUTHENTICATED_LOCALHOST` | Opt in to unauthenticated HTTP bound only to `127.0.0.1`. Logs a warning. | `false` | No |
 | `FASTMCP_HTTP_PORT` | Port exposed when `HTTP_TRANSPORT=true` | `9002` | No |
 | `FHIR_SCOPE` | Override FHIR audience scope for the OBO flow (space-separated) | `{fhirUrl}/.default` | No |
-| `FASTMCP_SERVER_AUTH_AZURE_BASE_URL` | Public base URL of your FastMCP server | `http://localhost:9002` | No |
+| `FASTMCP_SERVER_AUTH_AZURE_BASE_URL` | Public base URL of your FastMCP server. A non-loopback value requires `OAUTH_ALLOWED_CLIENT_REDIRECT_URIS` | `http://localhost:9002` | No |
+| `OAUTH_ALLOWED_CLIENT_REDIRECT_URIS` | Space-separated MCP client redirect URI patterns. Required when the base URL is not loopback. Overrides the loopback default | loopback only, when the base URL is loopback | When the base URL is public |
 | `FASTMCP_SERVER_AUTH_AZURE_REDIRECT_PATH` | OAuth callback path appended to the base URL | `/auth/callback` | No |
 | `FASTMCP_SERVER_AUTH_AZURE_IDENTIFIER_URI` | Azure App registration Application ID URI | `api://{clientId}` | No |
 | `FASTMCP_SERVER_AUTH_AZURE_REQUIRED_SCOPES` | Space-separated scopes requested by the Azure provider | `user_impersonation` | No |
